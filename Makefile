@@ -16,8 +16,9 @@ $(ENGINE): engine/rndis_tether.c
 	@mkdir -p build
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
-app: engine app/MacAndroidTetherApp.swift app/Info.plist
+app: engine app/MacAndroidTetherApp.swift app/Info.plist scripts/make_icon.swift
 	@mkdir -p $(APP_DIR)/Contents/MacOS $(APP_DIR)/Contents/Resources
+	swift scripts/make_icon.swift $(APP_DIR)/Contents/Resources/AppIcon.icns
 	$(SWIFTC) -O -parse-as-library -target arm64-apple-macosx13.0 \
 		app/MacAndroidTetherApp.swift \
 		-o $(APP_DIR)/Contents/MacOS/MacAndroidTether
