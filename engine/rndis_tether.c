@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/file.h>
 #include <sys/kern_control.h>
 #include <sys/socket.h>
 #include <sys/sys_domain.h>
@@ -61,7 +62,7 @@
 #define RNDIS_STATUS_SUCCESS    0x00000000u
 #define RNDIS_MAJOR_VERSION     1u
 #define RNDIS_MINOR_VERSION     0u
-#define RNDIS_MAX_TRANSFER_SZ   (16u * 1024u)
+#define RNDIS_MAX_TRANSFER_SZ   (64u * 1024u)
 
 #define OID_GEN_MAXIMUM_FRAME_SIZE    0x00010106u
 #define OID_GEN_CURRENT_PACKET_FILTER 0x0001010Eu
@@ -83,8 +84,10 @@
 #define RNDIS_PKT_HDR_LEN 44u
 #define UTUN_AF_HDR_LEN    4u
 #define MAX_ETH_FRAME   1600u
-#define USB_RX_BUF_SZ  32768u
-#define USB_TX_BUF_SZ  16384u
+#define USB_RX_BUF_SZ  65536u
+#define USB_TX_BUF_SZ  65536u
+#define RX_RING_SLOTS  8u
+#define TX_BATCH_MAX   32u
 
 /* ---------- Little-Endian & Big-Endian Helpers ---------- */
 
@@ -484,6 +487,7 @@ static size_t utun_to_eth(uint8_t *out, size_t out_cap,
 /* ---------- Global Runtime State & Status Reporting ---------- */
 
 static atomic_bool g_stop = false;
+static atomic_bool g_reconnect = false;
 static bool g_json_status = false;
 static bool g_manage_dns  = true;
 
@@ -499,6 +503,11 @@ static stats_t g_stats;
 static void handle_signal(int sig) {
     (void)sig;
     atomic_store(&g_stop, true);
+}
+
+static void handle_reconnect_signal(int sig) {
+    (void)sig;
+    atomic_store(&g_reconnect, true);
 }
 
 static void emit_status(const char *state, const char *device, const char *iface,
@@ -895,6 +904,16 @@ static int rndis_ctrl_recv(usb_rndis_t *u, uint8_t *buf, uint16_t cap) {
 
 static uint32_t g_req_id = 1;
 
+static void rndis_halt_device(usb_rndis_t *u) {
+    if (!u || !u->ctrl_if) return;
+    uint8_t tx[12];
+    memset(tx, 0, sizeof(tx));
+    write_le32(tx + 0, RNDIS_MSG_HALT);
+    write_le32(tx + 4, 12u);
+    write_le32(tx + 8, g_req_id++);
+    (void)rndis_ctrl_send(u, tx, sizeof(tx));
+}
+
 static bool rndis_init_device(usb_rndis_t *u, uint32_t *out_mtu) {
     uint8_t tx[256], rx[1024];
 
@@ -1014,12 +1033,17 @@ static int utun_open(char *ifname_out, size_t ifname_cap) {
         close(fd);
         return -1;
     }
+
+    /* Tune utun socket buffers to 4 MB so fast 5G bursts never drop packets */
+    int sockbuf = 4 * 1024 * 1024;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sockbuf, sizeof(sockbuf));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sockbuf, sizeof(sockbuf));
     return fd;
 }
 
 static bool configure_routes_and_if(const char *ifname, uint32_t ip, uint32_t gw,
                                     uint32_t dns, uint32_t mtu) {
-    char ip_s[32], gw_s[32], dns_s[32], cmd[256];
+    char ip_s[32], gw_s[32], dns_s[32], cmd[1024];
     ip_to_str(ip, ip_s, sizeof(ip_s));
     ip_to_str(gw, gw_s, sizeof(gw_s));
     ip_to_str(dns, dns_s, sizeof(dns_s));
@@ -1038,9 +1062,28 @@ static bool configure_routes_and_if(const char *ifname, uint32_t ip, uint32_t gw
     (void)system(cmd);
 
     if (g_manage_dns && dns != 0) {
+        /* Register MacAndroidTether as a macOS Dynamic Store IPv4 + DNS service
+         * AND publish PrimaryInterface/PrimaryService so Safari, Chrome, and
+         * Network.framework apps recognize the Mac as online even when Wi-Fi is OFF. */
         snprintf(cmd, sizeof(cmd),
-                 "/usr/sbin/networksetup -setdnsservers Wi-Fi %s 1.1.1.1 >/dev/null 2>&1",
-                 dns_s);
+                 "/usr/sbin/scutil >/dev/null 2>&1 <<EOF\n"
+                 "d.init\n"
+                 "d.add Addresses * %s\n"
+                 "d.add DestAddresses * %s\n"
+                 "d.add InterfaceName %s\n"
+                 "set State:/Network/Service/MacAndroidTether/IPv4\n"
+                 "d.init\n"
+                 "d.add ServerAddresses * %s 1.1.1.1 8.8.8.8\n"
+                 "d.add SupplementalMatchDomains * \"\"\n"
+                 "set State:/Network/Service/MacAndroidTether/DNS\n"
+                 "d.init\n"
+                 "d.add PrimaryInterface %s\n"
+                 "d.add PrimaryService MacAndroidTether\n"
+                 "d.add Router %s\n"
+                 "set State:/Network/Global/IPv4\n"
+                 "quit\n"
+                 "EOF",
+                 ip_s, gw_s, ifname, dns_s, ifname, gw_s);
         (void)system(cmd);
     }
     return true;
@@ -1057,7 +1100,13 @@ static void cleanup_routes(const char *ifname) {
         (void)system(cmd);
     }
     if (g_manage_dns) {
-        (void)system("/usr/sbin/networksetup -setdnsservers Wi-Fi Empty >/dev/null 2>&1");
+        (void)system(
+            "/usr/sbin/scutil >/dev/null 2>&1 <<EOF\n"
+            "remove State:/Network/Service/MacAndroidTether/IPv4\n"
+            "remove State:/Network/Service/MacAndroidTether/DNS\n"
+            "remove State:/Network/Global/IPv4\n"
+            "quit\n"
+            "EOF");
     }
 }
 
@@ -1126,31 +1175,168 @@ static void *utun_to_usb_thread(void *arg) {
     uint8_t eth_buf[MAX_ETH_FRAME];
     uint8_t usb_buf[USB_TX_BUF_SZ];
 
-    while (!atomic_load(&g_stop) && atomic_load(&ta->session_alive)) {
+    /* Set non-blocking for fast multi-packet batch draining after poll() */
+    int flags = fcntl(bc->utun_fd, F_GETFL, 0);
+    if (flags >= 0) {
+        (void)fcntl(bc->utun_fd, F_SETFL, flags | O_NONBLOCK);
+    }
+
+    static const uint8_t bcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+    while (!atomic_load(&g_stop) && !atomic_load(&g_reconnect) && atomic_load(&ta->session_alive)) {
         struct pollfd pfd = { .fd = bc->utun_fd, .events = POLLIN, .revents = 0 };
-        int pr = poll(&pfd, 1, 150);
+        int pr = poll(&pfd, 1, 100);
         if (pr <= 0) continue;
 
-        ssize_t n = read(bc->utun_fd, in_buf, sizeof(in_buf));
-        if (n <= (ssize_t)UTUN_AF_HDR_LEN) continue;
+        /* Batch up to TX_BATCH_MAX outbound frames into one USB Bulk OUT transfer */
+        size_t batch_len = 0;
+        size_t batch_bytes = 0;
+        uint32_t batch_pkts = 0;
 
-        static const uint8_t bcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-        const uint8_t *dst_mac = bc->ns->has_gw_mac ? bc->ns->gw_mac : bcast;
-        size_t elen = utun_to_eth(eth_buf, sizeof(eth_buf), in_buf, (size_t)n,
-                                  bc->ns->our_mac, dst_mac);
-        if (elen == 0) continue;
+        while (batch_pkts < TX_BATCH_MAX &&
+               batch_len + RNDIS_PKT_HDR_LEN + MAX_ETH_FRAME <= sizeof(usb_buf)) {
+            ssize_t n = read(bc->utun_fd, in_buf, sizeof(in_buf));
+            if (n <= 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                break;
+            }
+            if (n <= (ssize_t)UTUN_AF_HDR_LEN) continue;
 
-        size_t ulen = rndis_wrap_ethernet(usb_buf, sizeof(usb_buf), eth_buf, elen);
-        if (ulen == 0) continue;
+            const uint8_t *dst_mac = bc->ns->has_gw_mac ? bc->ns->gw_mac : bcast;
+            size_t elen = utun_to_eth(eth_buf, sizeof(eth_buf), in_buf, (size_t)n,
+                                      bc->ns->our_mac, dst_mac);
+            if (elen == 0) continue;
 
-        if (usb_bulk_write(bc->usb, usb_buf, (uint32_t)ulen)) {
-            atomic_fetch_add(&g_stats.tx_bytes, (uint64_t)n);
-            atomic_fetch_add(&g_stats.tx_packets, 1);
-        } else if (atomic_load(&g_stop)) {
+            size_t ulen = rndis_wrap_ethernet(usb_buf + batch_len,
+                                              sizeof(usb_buf) - batch_len,
+                                              eth_buf, elen);
+            if (ulen == 0) break;
+
+            batch_len   += ulen;
+            batch_bytes += (size_t)n;
+            batch_pkts++;
+        }
+
+        if (batch_len == 0) continue;
+
+        if (usb_bulk_write(bc->usb, usb_buf, (uint32_t)batch_len)) {
+            atomic_fetch_add(&g_stats.tx_bytes, (uint64_t)batch_bytes);
+            atomic_fetch_add(&g_stats.tx_packets, (uint64_t)batch_pkts);
+        } else if (atomic_load(&g_stop) || atomic_load(&g_reconnect)) {
             break;
         }
     }
     return NULL;
+}
+
+/* ---------- Pipelined Multi-URB Async USB RX Ring ---------- */
+
+typedef struct rx_ring_s rx_ring_t;
+
+typedef struct {
+    rx_ring_t *ring;
+    uint8_t    buf[USB_RX_BUF_SZ];
+    bool       in_flight;
+} rx_slot_t;
+
+struct rx_ring_s {
+    bridge_ctx_t   *bc;
+    rx_slot_t       slots[RX_RING_SLOTS];
+    atomic_int      active_count;
+    atomic_bool     dead;
+    CFRunLoopRef    rl;
+    uint64_t        conn_start_ms;
+    uint64_t        last_stat_ms;
+    uint64_t        last_rx_bytes;
+    uint64_t        last_tx_bytes;
+    char            ip_s[32];
+    char            gw_s[32];
+    char            dns_s[32];
+    char            ifname[IFNAMSIZ];
+    uint32_t        mtu;
+};
+
+static void rx_async_cb(void *refcon, IOReturn result, void *arg0);
+
+static void rx_submit_slot(rx_slot_t *slot) {
+    rx_ring_t *ring = slot->ring;
+    if (atomic_load(&g_stop) || atomic_load(&g_reconnect) || atomic_load(&ring->dead)) {
+        slot->in_flight = false;
+        return;
+    }
+    usb_rndis_t *u = ring->bc->usb;
+    atomic_fetch_add(&ring->active_count, 1);
+    slot->in_flight = true;
+    IOReturn kr = (*u->data_if)->ReadPipeAsync(u->data_if, u->bulk_in_pipe,
+                                               slot->buf, USB_RX_BUF_SZ,
+                                               rx_async_cb, slot);
+    if (kr != kIOReturnSuccess) {
+        slot->in_flight = false;
+        atomic_fetch_sub(&ring->active_count, 1);
+        atomic_store(&ring->dead, true);
+        if (ring->rl) CFRunLoopStop(ring->rl);
+    }
+}
+
+static void rx_async_cb(void *refcon, IOReturn result, void *arg0) {
+    rx_slot_t *slot = (rx_slot_t *)refcon;
+    rx_ring_t *ring = slot->ring;
+    size_t n = (size_t)(uintptr_t)arg0;
+
+    slot->in_flight = false;
+    atomic_fetch_sub(&ring->active_count, 1);
+
+    if (result == kIOReturnSuccess && n > 0) {
+        rndis_parse_batch(slot->buf, n, on_rx_ethernet, ring->bc);
+        rx_submit_slot(slot);
+        return;
+    }
+
+    if (result == kIOUSBPipeStalled && !atomic_load(&g_stop) && !atomic_load(&g_reconnect)) {
+        usb_rndis_t *u = ring->bc->usb;
+        (*u->data_if)->ClearPipeStallBothEnds(u->data_if, u->bulk_in_pipe);
+        rx_submit_slot(slot);
+        return;
+    }
+
+    if (result == kIOReturnAborted || atomic_load(&g_stop) || atomic_load(&g_reconnect)) {
+        if (ring->rl && atomic_load(&ring->active_count) == 0) {
+            CFRunLoopStop(ring->rl);
+        }
+        return;
+    }
+
+    /* Fatal USB disconnect or hardware error */
+    atomic_store(&ring->dead, true);
+    if (ring->rl) CFRunLoopStop(ring->rl);
+}
+
+static void rx_timer_cb(CFRunLoopTimerRef timer, void *info) {
+    (void)timer;
+    rx_ring_t *ring = (rx_ring_t *)info;
+
+    if (atomic_load(&g_stop) || atomic_load(&g_reconnect) || atomic_load(&ring->dead)) {
+        usb_rndis_t *u = ring->bc->usb;
+        (*u->data_if)->AbortPipe(u->data_if, u->bulk_in_pipe);
+        if (ring->rl) CFRunLoopStop(ring->rl);
+        return;
+    }
+
+    uint64_t t = now_ms();
+    if (t - ring->last_stat_ms >= 1000ULL) {
+        uint64_t dt_ms = t - ring->last_stat_ms;
+        uint64_t cur_rx = atomic_load(&g_stats.rx_bytes);
+        uint64_t cur_tx = atomic_load(&g_stats.tx_bytes);
+        uint64_t rx_bps = ((cur_rx - ring->last_rx_bytes) * 1000ULL) / dt_ms;
+        uint64_t tx_bps = ((cur_tx - ring->last_tx_bytes) * 1000ULL) / dt_ms;
+        ring->last_rx_bytes = cur_rx;
+        ring->last_tx_bytes = cur_tx;
+        ring->last_stat_ms  = t;
+        emit_status("connected", ring->bc->usb->name, ring->ifname,
+                    ring->ip_s, ring->gw_s, ring->dns_s, ring->mtu,
+                    (t - ring->conn_start_ms) / 1000ULL, rx_bps, tx_bps,
+                    "USB tethering active");
+    }
 }
 
 static bool run_dhcp_handshake(bridge_ctx_t *bc) {
@@ -1344,6 +1530,15 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT,  handle_signal);
     signal(SIGTERM, handle_signal);
+    signal(SIGUSR1, handle_reconnect_signal);
+
+    int lock_fd = open("/tmp/mac_android_tether.lock", O_CREAT | O_RDWR, 0644);
+    if (lock_fd >= 0 && flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        emit_status("error", "", "", "", "", "", 0, 0, 0, 0,
+                    "Another MacAndroidTether engine is already running. Click Disconnect or Refresh.");
+        close(lock_fd);
+        return 1;
+    }
 
     emit_status("scanning", "", "", "", "", "", 0, 0, 0, 0,
                 "Waiting for Android phone with USB Tethering enabled...");
@@ -1355,6 +1550,7 @@ int main(int argc, char **argv) {
             continue;
         }
 
+        atomic_store(&g_reconnect, false);
         emit_status("connecting", usb.name, "", "", "", "", 0, 0, 0, 0,
                     "Initializing RNDIS link...");
 
@@ -1432,36 +1628,80 @@ int main(int argc, char **argv) {
         pthread_create(&tx_tid, NULL, utun_to_usb_thread, &ta);
 
         uint64_t conn_start_ms = now_ms();
-        uint64_t last_stat_ms  = conn_start_ms;
-        uint64_t last_rx_bytes = 0, last_tx_bytes = 0;
-
         emit_status("connected", usb.name, ifname, ip_s, gw_s, dns_s, mtu,
                     0, 0, 0, "USB tethering active");
 
-        uint8_t rx_buf[USB_RX_BUF_SZ];
-        while (!atomic_load(&g_stop)) {
-            uint32_t rlen = sizeof(rx_buf);
-            IOReturn kr = usb_bulk_read(&usb, rx_buf, &rlen);
-            if (kr == kIOReturnSuccess && rlen > 0) {
-                rndis_parse_batch(rx_buf, rlen, on_rx_ethernet, &bc);
-            } else if (kr != kIOUSBTransactionTimeout && kr != kIOReturnSuccess) {
-                /* Cable unplugged or USB error */
-                break;
+        static rx_ring_t ring;
+        memset(&ring, 0, sizeof(ring));
+        ring.bc = &bc;
+        ring.rl = CFRunLoopGetCurrent();
+        ring.conn_start_ms = conn_start_ms;
+        ring.last_stat_ms  = conn_start_ms;
+        ring.mtu = mtu;
+        strlcpy(ring.ip_s, ip_s, sizeof(ring.ip_s));
+        strlcpy(ring.gw_s, gw_s, sizeof(ring.gw_s));
+        strlcpy(ring.dns_s, dns_s, sizeof(ring.dns_s));
+        strlcpy(ring.ifname, ifname, sizeof(ring.ifname));
+        atomic_store(&ring.active_count, 0);
+        atomic_store(&ring.dead, false);
+
+        CFRunLoopSourceRef ev_src = NULL;
+        if ((*usb.data_if)->CreateInterfaceAsyncEventSource(usb.data_if, &ev_src) == kIOReturnSuccess && ev_src) {
+            CFRunLoopAddSource(ring.rl, ev_src, kCFRunLoopDefaultMode);
+
+            CFRunLoopTimerContext tctx = { 0, &ring, NULL, NULL, NULL };
+            CFRunLoopTimerRef timer = CFRunLoopTimerCreate(
+                kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + 0.25, 0.25, 0, 0,
+                rx_timer_cb, &tctx);
+            CFRunLoopAddTimer(ring.rl, timer, kCFRunLoopDefaultMode);
+
+            /* Submit all RX_RING_SLOTS buffers upfront for zero-gap USB pipelining */
+            for (uint32_t s = 0; s < RX_RING_SLOTS; s++) {
+                ring.slots[s].ring = &ring;
+                rx_submit_slot(&ring.slots[s]);
             }
 
-            uint64_t t = now_ms();
-            if (t - last_stat_ms >= 1000ULL) {
-                uint64_t dt_ms = t - last_stat_ms;
-                uint64_t cur_rx = atomic_load(&g_stats.rx_bytes);
-                uint64_t cur_tx = atomic_load(&g_stats.tx_bytes);
-                uint64_t rx_bps = ((cur_rx - last_rx_bytes) * 1000ULL) / dt_ms;
-                uint64_t tx_bps = ((cur_tx - last_tx_bytes) * 1000ULL) / dt_ms;
-                last_rx_bytes = cur_rx;
-                last_tx_bytes = cur_tx;
-                last_stat_ms  = t;
-                emit_status("connected", usb.name, ifname, ip_s, gw_s, dns_s, mtu,
-                            (t - conn_start_ms) / 1000ULL, rx_bps, tx_bps,
-                            "USB tethering active");
+            if (!atomic_load(&ring.dead)) {
+                CFRunLoopRun();
+            }
+
+            (*usb.data_if)->AbortPipe(usb.data_if, usb.bulk_in_pipe);
+            /* Drain any cancelled callbacks before removing event source */
+            for (int drain = 0; drain < 20 && atomic_load(&ring.active_count) > 0; drain++) {
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
+            }
+
+            CFRunLoopRemoveTimer(ring.rl, timer, kCFRunLoopDefaultMode);
+            CFRelease(timer);
+            CFRunLoopRemoveSource(ring.rl, ev_src, kCFRunLoopDefaultMode);
+            CFRelease(ev_src);
+        } else {
+            /* Safe synchronous fallback if async source creation fails */
+            uint8_t rx_buf[USB_RX_BUF_SZ];
+            uint64_t last_stat_ms = conn_start_ms;
+            uint64_t last_rx_bytes = 0, last_tx_bytes = 0;
+            while (!atomic_load(&g_stop) && !atomic_load(&g_reconnect)) {
+                uint32_t rlen = sizeof(rx_buf);
+                IOReturn kr = usb_bulk_read(&usb, rx_buf, &rlen);
+                if (kr == kIOReturnSuccess && rlen > 0) {
+                    rndis_parse_batch(rx_buf, rlen, on_rx_ethernet, &bc);
+                } else if (kr != kIOUSBTransactionTimeout && kr != kIOReturnSuccess) {
+                    break;
+                }
+                uint64_t t = now_ms();
+                if (t - last_stat_ms >= 1000ULL) {
+                    uint64_t dt_ms = t - last_stat_ms;
+                    uint64_t cur_rx = atomic_load(&g_stats.rx_bytes);
+                    uint64_t cur_tx = atomic_load(&g_stats.tx_bytes);
+                    uint64_t rx_bps = ((cur_rx - last_rx_bytes) * 1000ULL) / dt_ms;
+                    uint64_t tx_bps = ((cur_tx - last_tx_bytes) * 1000ULL) / dt_ms;
+                    last_rx_bytes = cur_rx;
+                    last_tx_bytes = cur_tx;
+                    last_stat_ms  = t;
+                    emit_status("connected", usb.name, ifname, ip_s, gw_s, dns_s, mtu,
+                                (t - conn_start_ms) / 1000ULL, rx_bps, tx_bps,
+                                "USB tethering active");
+                }
             }
         }
 
@@ -1470,12 +1710,20 @@ int main(int argc, char **argv) {
 
         cleanup_routes(ifname);
         close(utun_fd);
+        rndis_halt_device(&usb);
         usb_rndis_close(&usb);
 
         if (!atomic_load(&g_stop)) {
-            emit_status("reconnecting", "", "", "", "", "", 0, 0, 0, 0,
-                        "USB disconnected; waiting to reconnect...");
-            sleep(1);
+            if (atomic_load(&g_reconnect)) {
+                atomic_store(&g_reconnect, false);
+                emit_status("reconnecting", "", "", "", "", "", 0, 0, 0, 0,
+                            "Refreshing USB RNDIS link...");
+                usleep(400000);
+            } else {
+                emit_status("reconnecting", "", "", "", "", "", 0, 0, 0, 0,
+                            "USB disconnected; waiting to reconnect...");
+                sleep(1);
+            }
         }
     }
 
