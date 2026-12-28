@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ServiceManagement
 
 // MARK: - Android Logo Vector Icon
 
@@ -141,10 +142,16 @@ final class TetherController: ObservableObject {
     @Published var devices: [UsbDeviceInfo] = []
     @Published var isRunning: Bool = false
     @Published var manageDNS: Bool = true
+    @Published var passwordlessEnabled: Bool = false
+    @Published var autoStartOnLaunch: Bool {
+        didSet {
+            UserDefaults.standard.set(autoStartOnLaunch, forKey: "autoStartOnLaunch")
+        }
+    }
+    @Published var launchAtLogin: Bool = false
     @Published var lastError: String? = nil
 
     private let statusFilePath = "/tmp/mac_android_tether_status.jsonl"
-    private let pidFilePath = "/tmp/mac_android_tether.pid"
     private var tailTimer: Timer?
     private var lastFileOffset: UInt64 = 0
     private var launchStartTime: Date?
@@ -160,7 +167,105 @@ final class TetherController: ObservableObject {
     }
 
     init() {
+        // Default Auto-Start ON when reopening app / rebooting
+        if UserDefaults.standard.object(forKey: "autoStartOnLaunch") == nil {
+            UserDefaults.standard.set(true, forKey: "autoStartOnLaunch")
+        }
+        self.autoStartOnLaunch = UserDefaults.standard.bool(forKey: "autoStartOnLaunch")
+        self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        self.passwordlessEnabled = Self.checkPasswordless(enginePath: "/Applications/MacAndroidTether.app/Contents/Resources/rndis_tether")
+
         scanUSBDevices()
+
+        // Auto-start silently when passwordless mode is configured (never ambush with a password prompt on boot)
+        if autoStartOnLaunch && passwordlessEnabled {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                self?.startTethering()
+            }
+        }
+    }
+
+    static func checkPasswordless(enginePath: String) -> Bool {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        proc.arguments = ["-n", "-l"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else { return false }
+            let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            return FileManager.default.fileExists(atPath: "/etc/sudoers.d/mac_android_tether") &&
+                   out.contains("NOPASSWD") && out.contains(enginePath)
+        } catch {
+            return false
+        }
+    }
+
+    func refreshPasswordlessStatus() {
+        passwordlessEnabled = Self.checkPasswordless(enginePath: engineURL.path)
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+            lastError = nil
+        } catch {
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+            lastError = "Login Item update failed: \(error.localizedDescription)"
+        }
+    }
+
+    func enablePasswordlessMode() {
+        let user = NSUserName()
+        let enginePath = engineURL.path
+        let sudoersContent = """
+        # MacAndroidTether passwordless helper rule (scoped strictly to rndis_tether)
+        \(user) ALL=(root) NOPASSWD: \(enginePath) --json-status
+        \(user) ALL=(root) NOPASSWD: \(enginePath) --json-status --no-dns
+        \(user) ALL=(root) NOPASSWD: /usr/bin/pkill -TERM -x rndis_tether
+        \(user) ALL=(root) NOPASSWD: /usr/bin/pkill -KILL -x rndis_tether
+        \(user) ALL=(root) NOPASSWD: /usr/bin/pkill -USR1 -x rndis_tether
+        """
+        let tmpPath = "/tmp/mac_android_tether_sudoers.tmp"
+        do {
+            try sudoersContent.appending("\n").write(toFile: tmpPath, atomically: true, encoding: .utf8)
+        } catch {
+            lastError = "Failed to prepare sudoers rule: \(error.localizedDescription)"
+            return
+        }
+
+        let cmd = "/usr/sbin/visudo -cf '\(tmpPath)' && /usr/bin/install -o root -g wheel -m 0440 '\(tmpPath)' /etc/sudoers.d/mac_android_tether && /bin/rm -f '\(tmpPath)'"
+        let appleScript = "do shell script \"\(cmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges"
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            proc.arguments = ["-e", appleScript]
+            let errPipe = Pipe()
+            proc.standardOutput = Pipe()
+            proc.standardError = errPipe
+            try? proc.run()
+            proc.waitUntilExit()
+
+            DispatchQueue.main.async {
+                if proc.terminationStatus == 0 {
+                    self?.refreshPasswordlessStatus()
+                    self?.lastError = nil
+                } else {
+                    let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? "Passwordless setup cancelled."
+                    self?.lastError = msg
+                }
+            }
+        }
     }
 
     func scanUSBDevices() {
@@ -202,15 +307,50 @@ final class TetherController: ObservableObject {
         }
     }
 
+    private func runPrivilegedShell(_ command: String, usePasswordless: Bool, completion: ((Int32, String) -> Void)? = nil) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            if usePasswordless {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+                proc.arguments = ["-c", command]
+                let errPipe = Pipe()
+                proc.standardOutput = Pipe()
+                proc.standardError = errPipe
+                do {
+                    try proc.run()
+                    proc.waitUntilExit()
+                    let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    completion?(proc.terminationStatus, msg)
+                } catch {
+                    completion?(1, error.localizedDescription)
+                }
+            } else {
+                let appleScript = "do shell script \"\(command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges"
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                proc.arguments = ["-e", appleScript]
+                let errPipe = Pipe()
+                proc.standardOutput = Pipe()
+                proc.standardError = errPipe
+                do {
+                    try proc.run()
+                    proc.waitUntilExit()
+                    let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    completion?(proc.terminationStatus, msg)
+                } catch {
+                    completion?(1, error.localizedDescription)
+                }
+            }
+        }
+    }
+
     func refreshConnection() {
         lastError = nil
+        refreshPasswordlessStatus()
         scanUSBDevices()
-        guard isRunning,
-              let pidText = try? String(contentsOfFile: pidFilePath, encoding: .utf8)
-                  .trimmingCharacters(in: .whitespacesAndNewlines),
-              let pid = Int(pidText), pid > 0 else {
-            return
-        }
+        guard isRunning else { return }
 
         status = EngineStatus(
             state: "reconnecting",
@@ -230,16 +370,10 @@ final class TetherController: ObservableObject {
             message: "Refreshing USB RNDIS link..."
         )
 
-        let scriptSource = "do shell script \"kill -USR1 \(pid) 2>/dev/null || true\" with administrator privileges"
-        DispatchQueue.global(qos: .userInitiated).async {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            proc.arguments = ["-e", scriptSource]
-            proc.standardOutput = Pipe()
-            proc.standardError = Pipe()
-            try? proc.run()
-            proc.waitUntilExit()
-        }
+        let cmd = passwordlessEnabled
+            ? "/usr/bin/sudo -n /usr/bin/pkill -USR1 -x rndis_tether 2>/dev/null || true"
+            : "/usr/bin/pkill -USR1 -x rndis_tether 2>/dev/null || true"
+        runPrivilegedShell(cmd, usePasswordless: passwordlessEnabled)
     }
 
     func startTethering() {
@@ -250,6 +384,7 @@ final class TetherController: ObservableObject {
             return
         }
 
+        refreshPasswordlessStatus()
         lastError = nil
         receivedAnyStatus = false
         launchStartTime = Date()
@@ -268,7 +403,9 @@ final class TetherController: ObservableObject {
             tx_packets: 0,
             rx_bps: 0,
             tx_bps: 0,
-            message: "Requesting administrator permission to start USB bridge..."
+            message: passwordlessEnabled
+                ? "Starting USB bridge..."
+                : "Requesting administrator permission to start USB bridge..."
         )
 
         // Prepare fresh status file
@@ -278,47 +415,25 @@ final class TetherController: ObservableObject {
 
         let dnsFlag = manageDNS ? "" : " --no-dns"
         let escapedBin = url.path.replacingOccurrences(of: "'", with: "'\\''")
-        // Do NOT use nohup here — inside macOS osascript `do shell script`, nohup fails with
-        // "can't detach from console: No such process". Redirecting stdin/stdout/stderr with `&`
-        // detaches cleanly and returns immediately.
-        let cmd = "pkill -TERM -x rndis_tether 2>/dev/null || true; sleep 1; pkill -KILL -x rndis_tether 2>/dev/null || true; sleep 0.2; '\(escapedBin)' --json-status\(dnsFlag) </dev/null >'\(statusFilePath)' 2>&1 & echo $! >'\(pidFilePath)'"
-        let appleScript = "do shell script \"\(cmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges"
+        let cmd: String
+        if passwordlessEnabled {
+            cmd = "/usr/bin/sudo -n /usr/bin/pkill -TERM -x rndis_tether 2>/dev/null || true; sleep 0.8; /usr/bin/sudo -n /usr/bin/pkill -KILL -x rndis_tether 2>/dev/null || true; sleep 0.2; /usr/bin/sudo -n '\(escapedBin)' --json-status\(dnsFlag) </dev/null >'\(statusFilePath)' 2>&1 &"
+        } else {
+            cmd = "/usr/bin/pkill -TERM -x rndis_tether 2>/dev/null || true; sleep 1; /usr/bin/pkill -KILL -x rndis_tether 2>/dev/null || true; sleep 0.2; '\(escapedBin)' --json-status\(dnsFlag) </dev/null >'\(statusFilePath)' 2>&1 &"
+        }
 
         isRunning = true
         startTailingStatus()
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            proc.arguments = ["-e", appleScript]
-            let errPipe = Pipe()
-            proc.standardOutput = Pipe()
-            proc.standardError = errPipe
-
-            do {
-                try proc.run()
-                proc.waitUntilExit()
-                if proc.terminationStatus != 0 {
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    let msg = String(data: errData, encoding: .utf8)?
-                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? "Administrator prompt cancelled or failed."
-                    DispatchQueue.main.async {
-                        self?.stopTailingStatus()
-                        self?.isRunning = false
-                        self?.status = .idle
-                        self?.lastError = msg
-                    }
-                } else {
-                    DispatchQueue.main.async {
-                        self?.launchStartTime = Date()
-                    }
-                }
-            } catch {
-                DispatchQueue.main.async {
+        runPrivilegedShell(cmd, usePasswordless: passwordlessEnabled) { [weak self] code, msg in
+            DispatchQueue.main.async {
+                if code != 0 {
                     self?.stopTailingStatus()
                     self?.isRunning = false
                     self?.status = .idle
-                    self?.lastError = error.localizedDescription
+                    self?.lastError = msg.isEmpty ? "Administrator prompt cancelled or failed." : msg
+                } else {
+                    self?.launchStartTime = Date()
                 }
             }
         }
@@ -326,15 +441,11 @@ final class TetherController: ObservableObject {
 
     func stopTethering() {
         stopTailingStatus()
-        let scriptSource = "do shell script \"pkill -TERM -x rndis_tether 2>/dev/null || true; sleep 1; pkill -KILL -x rndis_tether 2>/dev/null || true\" with administrator privileges"
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            proc.arguments = ["-e", scriptSource]
-            proc.standardOutput = Pipe()
-            proc.standardError = Pipe()
-            try? proc.run()
-            proc.waitUntilExit()
+        let cmd = passwordlessEnabled
+            ? "/usr/bin/sudo -n /usr/bin/pkill -TERM -x rndis_tether 2>/dev/null || true; sleep 0.8; /usr/bin/sudo -n /usr/bin/pkill -KILL -x rndis_tether 2>/dev/null || true"
+            : "/usr/bin/pkill -TERM -x rndis_tether 2>/dev/null || true; sleep 1; /usr/bin/pkill -KILL -x rndis_tether 2>/dev/null || true"
+
+        runPrivilegedShell(cmd, usePasswordless: passwordlessEnabled) { [weak self] _, _ in
             DispatchQueue.main.async {
                 self?.isRunning = false
                 self?.status = .idle
@@ -382,7 +493,6 @@ final class TetherController: ObservableObject {
                                 stopTailingStatus()
                             }
                         } else if !receivedAnyStatus {
-                            // Surface any unexpected stderr line immediately instead of hanging
                             lastError = line
                             isRunning = false
                             status = .idle
@@ -393,7 +503,6 @@ final class TetherController: ObservableObject {
             }
         }
 
-        // Watchdog: if engine produced nothing 10s after start, report clearly
         if isRunning && !receivedAnyStatus,
            let started = launchStartTime,
            Date().timeIntervalSince(started) > 10.0 {
@@ -447,7 +556,7 @@ struct TetherPopoverView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 11) {
             // Header with Android logo
             HStack(spacing: 10) {
                 AndroidLogoBadge(color: statusColor, size: 28)
@@ -481,6 +590,7 @@ struct TetherPopoverView: View {
                         Spacer()
                         StatBadge(label: "Upload", value: TetherController.formatMbps(controller.status.tx_bps), icon: "arrow.up.circle.fill", color: .purple)
                     }
+
                     // Session Data Used card
                     let totalBytes = controller.status.rx_bytes + controller.status.tx_bytes
                     HStack {
@@ -555,9 +665,37 @@ struct TetherPopoverView: View {
 
             Divider()
 
-            Toggle("Set DNS automatically (works with Wi-Fi off)", isOn: $controller.manageDNS)
+            VStack(alignment: .leading, spacing: 5) {
+                Toggle("Auto-start tethering when app opens", isOn: $controller.autoStartOnLaunch)
+                    .font(.caption)
+                Toggle("Launch MacAndroidTether at login", isOn: Binding(
+                    get: { controller.launchAtLogin },
+                    set: { controller.setLaunchAtLogin($0) }
+                ))
                 .font(.caption)
-                .disabled(controller.isRunning)
+                Toggle("Set DNS automatically (works with Wi-Fi off)", isOn: $controller.manageDNS)
+                    .font(.caption)
+                    .disabled(controller.isRunning)
+            }
+
+            if !controller.passwordlessEnabled {
+                Button(action: { controller.enablePasswordlessMode() }) {
+                    Label("Enable Passwordless Mode (Ask Once)", systemImage: "lock.open.fill")
+                        .font(.caption)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(.green)
+            } else {
+                HStack(spacing: 5) {
+                    Image(systemName: "checkmark.shield.fill")
+                        .foregroundColor(Color(red: 0.239, green: 0.863, blue: 0.518))
+                        .font(.caption)
+                    Text("Passwordless mode active")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+            }
 
             // Primary action
             HStack {
@@ -586,7 +724,7 @@ struct TetherPopoverView: View {
             }
         }
         .padding(14)
-        .frame(width: 320)
+        .frame(width: 330)
     }
 }
 
